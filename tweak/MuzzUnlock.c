@@ -44,6 +44,52 @@ extern void free(void *);
 
 extern int printf(const char *fmt, ...);
 
+/* File logging: printf goes nowhere useful on iOS, but a log in the app's
+   Documents folder is readable from LiveContainer's file browser. */
+extern char *getenv(const char *name);
+extern int open(const char *path, int flags, ...);
+extern long write(int fd, const void *buf, unsigned long n);
+extern int close(int fd);
+extern int snprintf(char *buf, unsigned long size, const char *fmt, ...);
+
+#define O_WRONLY 0x0001
+#define O_CREAT  0x0200
+#define O_APPEND 0x0008
+
+static char g_logpath[512];
+
+static void log_init(void) {
+    const char *home = getenv("HOME");
+    if (!home) return;
+    snprintf(g_logpath, sizeof(g_logpath), "%s/Documents/muzzunlock.log", home);
+}
+
+static void logfmt(const char *fmt, ...);
+
+/* The real one, with stdarg (clang builtin header available without an SDK). */
+#include <stdarg.h>
+
+extern int vsnprintf(char *buf, unsigned long size, const char *fmt, va_list ap);
+
+static void logfmt(const char *fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+
+    printf("%s", buf);
+
+    if (!g_logpath[0]) log_init();
+    if (!g_logpath[0]) return;
+
+    int fd = open(g_logpath, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    write(fd, buf, (unsigned long)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+    close(fd);
+}
+
 /* ---- config ------------------------------------------------------------ */
 
 #define BIG_BALANCE 9999L
@@ -78,17 +124,6 @@ static const char *kPaywallNeedles[] = {
 
 /* ---- tiny string helpers (no libc deps beyond the compiler's inlining) - */
 
-static int ci_equal(const char *a, const char *b) {
-    while (*a && *b) {
-        char x = *a, y = *b;
-        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
-        if (x != y) return 0;
-        a++; b++;
-    }
-    return *a == 0 && *b == 0;
-}
-
 static int ci_contains(const char *hay, const char *needle) {
     if (!hay || !needle || !*needle) return 0;
     const char *h = hay;
@@ -121,6 +156,16 @@ static int starts_with(const char *s, const char *prefix) {
     return 1;
 }
 
+/* Only touch the app's own classes: Swift types (_TtC...) and Realm objects.
+   Keeps the sweep from swizzling random SDK internals. */
+static int is_app_class(const char *cname) {
+    if (!cname) return 0;
+    if (starts_with(cname, "_TtC")) return 1;
+    if (starts_with(cname, "RLM")) return 1;
+    if (ci_contains(cname, "Muzz")) return 1;
+    return 0;
+}
+
 /* ---- forced IMPs ------------------------------------------------------- */
 
 static long imp_big(id self, SEL _cmd) { (void)self; (void)_cmd; return BIG_BALANCE; }
@@ -144,6 +189,7 @@ static int is_bool_return(char c) {
 static void sweep_class(Class cls) {
     const char *cname = class_getName(cls);
     if (!cname) return;
+    if (!is_app_class(cname)) return;
     if (starts_with(cname, "NSKVONotifying_")) return;
     if (starts_with(cname, "__NSCF")) return;
 
@@ -162,15 +208,15 @@ static void sweep_class(Class cls) {
         if (is_integer_return(rt) && matches_any(sname, kBalanceNeedles)) {
             method_setImplementation(m, (IMP)imp_big);
             g_hooked++;
-            printf("[MuzzUnlock] int  -[%s %s]\n", cname, sname);
+            logfmt("[MuzzUnlock] int  -[%s %s]\n", cname, sname);
         } else if (is_bool_return(rt) && matches_any(sname, kGateNeedles)) {
             method_setImplementation(m, (IMP)imp_yes);
             g_hooked++;
-            printf("[MuzzUnlock] YES  -[%s %s]\n", cname, sname);
+            logfmt("[MuzzUnlock] YES  -[%s %s]\n", cname, sname);
         } else if (is_bool_return(rt) && matches_any(sname, kAtLimitNeedles)) {
             method_setImplementation(m, (IMP)imp_no);
             g_hooked++;
-            printf("[MuzzUnlock] NO   -[%s %s]\n", cname, sname);
+            logfmt("[MuzzUnlock] NO   -[%s %s]\n", cname, sname);
         }
     }
     free(methods);
@@ -188,7 +234,42 @@ static void run_sweep(void) {
     total = objc_getClassList(classes, total);
 
     for (int i = 0; i < total; i++) sweep_class(classes[i]);
-    printf("[MuzzUnlock] swept %d classes, %d hooks\n", total, g_hooked);
+    logfmt("[MuzzUnlock] swept %d classes, %d hooks\n", total, g_hooked);
+}
+
+/* Diagnostic: report every class/selector that looks like a like/boost
+   counter, ignoring the app-class filter. If the hooks miss, this log tells
+   us exactly where the real one lives. */
+static void diagnose_selectors(void) {
+    int total = objc_getClassList(0, 0);
+    if (total <= 0) return;
+    if (total > 65536) total = 65536;
+    static Class classes[65536];
+    total = objc_getClassList(classes, total);
+
+    int found = 0;
+    for (int i = 0; i < total; i++) {
+        const char *cname = class_getName(classes[i]);
+        if (!cname) continue;
+        unsigned int n = 0;
+        Method *methods = class_copyMethodList(classes[i], &n);
+        if (!methods) continue;
+        for (unsigned int j = 0; j < n && found < 200; j++) {
+            const char *s = sel_getName(method_getName(methods[j]));
+            if (!s) continue;
+            int likeish = ci_contains(s, "like") || ci_contains(s, "boost")
+                       || ci_contains(s, "compliment") || ci_contains(s, "quota");
+            int countish = ci_contains(s, "remain") || ci_contains(s, "balance")
+                        || ci_contains(s, "limit") || ci_contains(s, "count");
+            if (likeish && countish) {
+                const char *enc = method_getTypeEncoding(methods[j]);
+                logfmt("[MuzzUnlock] DIAG -[%s %s] ret=%c\n", cname, s, enc ? enc[0] : '?');
+                found++;
+            }
+        }
+        free(methods);
+    }
+    logfmt("[MuzzUnlock] diag done: %d candidates\n", found);
 }
 
 /* ---- NSUserDefaults counters ------------------------------------------- */
@@ -258,7 +339,7 @@ static void install_defaults_hooks(void) {
         method_setImplementation(m3, (IMP)hook_doubleForKey2);
     }
 
-    printf("[MuzzUnlock] defaults hooks installed\n");
+    logfmt("[MuzzUnlock] defaults hooks installed\n");
 }
 
 /* ---- paywall presentation gate ---------------------------------------- */
@@ -269,33 +350,56 @@ static int class_is_paywall(Class cls) {
 }
 
 static void (*orig_present)(id, SEL, id, int, id);
+static void (*orig_push)(id, SEL, id, int);
 
 static void hook_presentViewController(id self, SEL _cmd, id target, int animated, id completion) {
     run_sweep(); /* lazy second chance, first presentation is well after launch */
     if (target && class_is_paywall(object_getClass(target))) {
-        printf("[MuzzUnlock] suppressed %s\n", class_getName(object_getClass(target)));
+        logfmt("[MuzzUnlock] suppressed present %s\n", class_getName(object_getClass(target)));
         return;
     }
     if (orig_present) orig_present(self, _cmd, target, animated, completion);
 }
 
+static void hook_pushViewController(id self, SEL _cmd, id target, int animated) {
+    run_sweep();
+    if (target && class_is_paywall(object_getClass(target))) {
+        logfmt("[MuzzUnlock] suppressed push %s\n", class_getName(object_getClass(target)));
+        return;
+    }
+    if (orig_push) orig_push(self, _cmd, target, animated);
+}
+
 static void install_presentation_gate(void) {
     Class vc = objc_getClass("UIViewController");
     if (!vc) return;
+
     SEL sel = sel_registerName("presentViewController:animated:completion:");
     Method m = class_getInstanceMethod(vc, sel);
     if (!m) return;
     orig_present = (void (*)(id, SEL, id, int, id))method_getImplementation(m);
     method_setImplementation(m, (IMP)hook_presentViewController);
-    printf("[MuzzUnlock] presentation gate installed\n");
+
+    Class nav = objc_getClass("UINavigationController");
+    if (nav) {
+        SEL ps = sel_registerName("pushViewController:animated:");
+        Method m2 = class_getInstanceMethod(nav, ps);
+        if (m2) {
+            orig_push = (void (*)(id, SEL, id, int))method_getImplementation(m2);
+            method_setImplementation(m2, (IMP)hook_pushViewController);
+        }
+    }
+
+    logfmt("[MuzzUnlock] presentation gate installed\n");
 }
 
 /* ---- entry ------------------------------------------------------------- */
 
 __attribute__((constructor))
 static void muzzunlock_init(void) {
-    printf("[MuzzUnlock] loaded\n");
+    logfmt("[MuzzUnlock] loaded\n");
     install_defaults_hooks();
     install_presentation_gate();
     run_sweep();
+    diagnose_selectors();
 }

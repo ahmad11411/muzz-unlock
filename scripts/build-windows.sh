@@ -8,7 +8,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-LLVM_DIR="${LLVM_DIR:-$PWD/toolchain/llvm}"
+LLVM_DIR="${LLVM_DIR:-}"
+if [ -z "$LLVM_DIR" ]; then
+  for cand in "$PWD/toolchain/llvm" "$PWD"/toolchain/clang+llvm-*; do
+    if [ -x "$cand/bin/clang.exe" ]; then LLVM_DIR="$cand"; break; fi
+  done
+fi
 CLANG="$LLVM_DIR/bin/clang.exe"
 LLD="$LLVM_DIR/bin/ld64.lld.exe"
 

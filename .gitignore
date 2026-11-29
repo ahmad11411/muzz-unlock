@@ -1,0 +1,6 @@
+*.ipa
+x/
+out/
+.theos/
+*.dylib
+*.o

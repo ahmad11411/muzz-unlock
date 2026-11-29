@@ -237,6 +237,44 @@ static void run_sweep(void) {
     logfmt("[MuzzUnlock] swept %d classes, %d hooks\n", total, g_hooked);
 }
 
+/* Diagnostic: dump every selector on the app's own classes so the exact
+   counter/reward/gate names can be hard-targeted. Written once. */
+static void dump_all(void) {
+    const char *home = getenv("HOME");
+    if (!home) return;
+    char marker[512];
+    snprintf(marker, sizeof(marker), "%s/Documents/muzzunlock.dumped", home);
+    int mfd = open(marker, 0);
+    if (mfd >= 0) { close(mfd); return; }   /* already dumped */
+
+    int total = objc_getClassList(0, 0);
+    if (total <= 0) return;
+    if (total > 65536) total = 65536;
+    static Class classes[65536];
+    total = objc_getClassList(classes, total);
+
+    logfmt("\n=== CLASS DUMP BEGIN ===\n");
+    for (int i = 0; i < total; i++) {
+        const char *cname = class_getName(classes[i]);
+        if (!cname || !is_app_class(cname)) continue;
+        unsigned int n = 0;
+        Method *methods = class_copyMethodList(classes[i], &n);
+        if (!methods || n == 0) { free(methods); continue; }
+
+        logfmt("C %s\n", cname);
+        for (unsigned int j = 0; j < n; j++) {
+            const char *s = sel_getName(method_getName(methods[j]));
+            const char *enc = method_getTypeEncoding(methods[j]);
+            if (s) logfmt("  %c %s\n", enc ? enc[0] : '?', s);
+        }
+        free(methods);
+    }
+    logfmt("=== CLASS DUMP END ===\n");
+
+    int fd = open(marker, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0) close(fd);
+}
+
 /* Diagnostic: report every class/selector that looks like a like/boost
    counter, ignoring the app-class filter. If the hooks miss, this log tells
    us exactly where the real one lives. */
@@ -402,4 +440,5 @@ static void muzzunlock_init(void) {
     install_presentation_gate();
     run_sweep();
     diagnose_selectors();
+    dump_all();
 }

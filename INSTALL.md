@@ -1,64 +1,72 @@
-# INSTALL — getting the dylib into LiveContainer
+# INSTALL — build on Windows, install into LiveContainer
 
-You have no Mac and no WSL on this box, so build on GitHub's macOS runners.
+No Mac. No WSL. No Xcode. No Theos. The tweak is headerless pure C, so a
+portable LLVM bundle is all it needs.
 
 ## 1. Build
 
+The LLVM bundle is already downloading to `toolchain/llvm.tar.xz`. Extract it
+once:
+
 ```bash
 cd C:/Users/Ahmad/Desktop/claude/Muzz
-git init -b main
-git add .
-git commit -m "muzz unlock"
-# create an empty repo on github.com first, then:
-git remote add origin https://github.com/<you>/muzz-unlock.git
-git push -u origin main
+python - <<'PY'
+import tarfile, os
+os.makedirs("toolchain/llvm", exist_ok=True)
+with tarfile.open("toolchain/llvm.tar.xz") as t:
+    t.extractall("toolchain")
+print(os.listdir("toolchain"))
+PY
+# rename the extracted top dir to toolchain/llvm
+mv toolchain/clang+llvm-* toolchain/llvm
 ```
 
-Actions runs `macos-14`, installs Theos, builds, and uploads
-`muzz-dylibs` as an artifact. Grab `MuzzUnlock.dylib` from the run page.
-
-If you ever get a Mac or install WSL2 (`wsl --install`, reboot):
+Then:
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
-export THEOS=~/theos
-cd /mnt/c/Users/Ahmad/Desktop/claude/Muzz && make
-# → out/MuzzUnlock.dylib
+bash scripts/build-windows.sh
+ls -lh out/MuzzUnlock.dylib
 ```
+
+That's it — `clang -target arm64-apple-ios15.0` for the object, `ld64.lld
+-dylib -undefined dynamic_lookup` for the link. Nothing to link against, every
+ObjC symbol resolves at runtime.
 
 ## 2. Get it onto the phone
 
-Any of: AirDrop, `python -m http.server` on the PC and Safari download,
-iCloud Drive, or Files.app over USB.
+AirDrop, iCloud Drive, Files app over USB, or serve it and open in Safari:
 
-## 3. Drop it in LiveContainer
+```bash
+cd out && python -m http.server 8080
+# on the iPhone: http://<pc-lan-ip>:8080/MuzzUnlock.dylib
+```
 
-1. Open **LiveContainer**.
-2. Long-press the **Muzz** app icon → **Tweaks** (older builds: Settings →
-   per-app settings → Tweak folder).
-3. Copy `MuzzUnlock.dylib` into that folder.
-4. Force-quit LiveContainer from the app switcher. **Full kill** — the tweak
-   loader only runs on cold start.
-5. Launch Muzz. In Console you'd see `[MuzzUnlock] swept N classes`.
+## 3. Load it in LiveContainer
 
-If the app crashes on launch, the tweak folder is wrong or the dylib is
-arm64e-mismatched — rebuild with `ARCHS = arm64 arm64e`.
+1. Long-press **Muzz** in LiveContainer → **Tweaks** (or Settings → the app →
+   Tweak folder).
+2. Copy `MuzzUnlock.dylib` in.
+3. **Reinstall / re-sign the app** if LiveContainer offers it — LiveContainer
+   has to sign the injected library with your profile, and adding a file to an
+   already-signed container can make the load fail.
+4. Force-quit LiveContainer completely (app switcher swipe-up).
+5. Launch Muzz.
 
-## 4. What to expect
+You should see `[MuzzUnlock] loaded` and `swept N classes, M hooks` in the
+device console (LiveContainer → Settings → Logs, or `idevicesyslog` if you
+have it). If M is 0, the app's counters are pure Swift and out of reach — say
+so and I'll go the response-rewriting route instead.
 
-Immediately visible:
-- The limited-likes / upsell modal stops interrupting you.
-- No paywall screens.
+## 4. What you'll notice
 
-After your 12-hour server window resets, you should get **more working likes
-than before**, because the client stops refusing to send them based on its
-stale cached counter. That's the real gain.
+- No limited-likes modal, no paywall screens.
+- The app stops refusing to send a like based on its cached counter.
+- After a 12-hour window resets, you get every like the server actually grants,
+  instead of the client eating some of them.
 
-What you will still see: once the server genuinely registers 60 likes in the
-window, the swipe comes back `NO_MORE_LIKES` and you get the upsell — which
-the tweak now suppresses, so it'll look like the like silently reverts. That is
-the server, not the patch.
+When the server truly says stop, the like silently reverts instead of popping
+the upsell. That's their database, not the patch.
 
 ## 5. Undo
 
-Delete the dylib from the tweak folder. Nothing else is touched.
+Delete the dylib from the tweak folder and relaunch.

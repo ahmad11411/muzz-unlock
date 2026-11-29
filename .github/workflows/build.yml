@@ -11,32 +11,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Theos
+      - name: Build dylib
         run: |
           set -euo pipefail
-          export THEOS=$HOME/theos
-          echo "THEOS=$THEOS" >> $GITHUB_ENV
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks"
-          curl -fL https://github.com/theos/sdks/archive/master.tar.gz -o /tmp/sdks.tgz
-          tar xzf /tmp/sdks.tgz -C /tmp
-          mv /tmp/sdks-master/*.sdk "$THEOS/sdks/"
-          ls "$THEOS/sdks"
-
-      - name: Setup PATH
-        run: echo "$HOME/theos/bin" >> $GITHUB_PATH
-
-      - name: Build
-        run: |
-          set -euo pipefail
-          make clean || true
-          make -j4 FINALPACKAGE=1 DEBUG=0
-          mkdir -p out
-          find .theos/obj -name '*.dylib' -exec cp {} out/ \;
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun clang -target arm64-apple-ios15.0 -O2 -c tweak/MuzzUnlock.c -o MuzzUnlock.o
+          xcrun clang -dynamiclib -target arm64-apple-ios15.0 \
+            -isysroot "$SDK" \
+            -undefined dynamic_lookup \
+            -install_name @rpath/MuzzUnlock.dylib \
+            -o MuzzUnlock.dylib MuzzUnlock.o
+          mkdir -p out && mv MuzzUnlock.dylib out/
           ls -lh out
 
       - uses: actions/upload-artifact@v4
         with:
-          name: muzz-dylibs
-          path: out/*.dylib
+          name: muzz-dylib
+          path: out/MuzzUnlock.dylib
           if-no-files-found: error

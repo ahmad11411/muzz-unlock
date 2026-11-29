@@ -4,3 +4,5 @@ out/
 .theos/
 *.dylib
 *.o
+toolchain/
+build/

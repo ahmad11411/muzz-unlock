@@ -1,0 +1,301 @@
+/*
+ * MuzzUnlock.c — headerless ObjC-runtime tweak for Muzz v8.97.0.
+ *
+ * Pure C. No SDK, no Foundation, no Blocks, no ARC, no substrate.
+ * Everything resolves through the ObjC runtime at load time.
+ *
+ * Strategy: Muzz is Swift, so most of its models never appear in the ObjC
+ * class list. What DOES appear is anything @objc-visible — Realm objects
+ * (RealmLikesBalance), NSObject subclasses, UIKit controllers, and the
+ * UserDefaults store. That is the entire attack surface on a non-jailbroken
+ * device without a disassembler, and it happens to include the counter the
+ * client actually reads to decide whether to block you.
+ *
+ * It sweeps every registered class by selector NAME and return type, so it
+ * keeps working when Muzz renames classes between versions.
+ *
+ * What it cannot do: create likes on Muzz's server. Their backend answers
+ * NO_MORE_LIKES once the window is spent. This removes the client's own
+ * refusal so every like the server will accept actually goes out.
+ */
+
+/* ---- runtime ABI ------------------------------------------------------- */
+
+typedef struct objc_class *Class;
+typedef struct objc_object *id;
+typedef struct objc_selector *SEL;
+typedef struct objc_method *Method;
+typedef void *IMP;
+
+extern Class objc_getClass(const char *name);
+extern int objc_getClassList(Class *buffer, int bufferCount);
+extern const char *class_getName(Class cls);
+extern Class class_getSuperclass(Class cls);
+extern Method class_getInstanceMethod(Class cls, SEL name);
+extern Method *class_copyMethodList(Class cls, unsigned int *outCount);
+extern SEL method_getName(Method m);
+extern IMP method_getImplementation(Method m);
+extern IMP method_setImplementation(Method m, IMP imp);
+extern const char *method_getTypeEncoding(Method m);
+extern SEL sel_registerName(const char *str);
+extern const char *sel_getName(SEL sel);
+extern Class object_getClass(id obj);
+extern void free(void *);
+
+extern int printf(const char *fmt, ...);
+
+/* ---- config ------------------------------------------------------------ */
+
+#define BIG_BALANCE 9999L
+
+static const char *kBalanceNeedles[] = {
+    "remaininglikes", "likesbalance", "remaininglikecount",
+    "likebalance", "likesremaining", "remaining_likes",
+    0
+};
+
+static const char *kGateNeedles[] = {
+    "canlike", "cansendlike", "haslikes", "haslikeremaining",
+    "iseligibletolike", "canswipe", "allowlike",
+    0
+};
+
+static const char *kAtLimitNeedles[] = {
+    "atlikelimit", "isatlimit", "likelimited", "islikelimited",
+    0
+};
+
+static const char *kDefaultsNeedles[] = {
+    "remaining_likes", "remaininglikes", "likes_used", "likesused",
+    "likes_count", "like_count", "likecount", "last_like", "likes_remaining",
+    0
+};
+
+static const char *kPaywallNeedles[] = {
+    "paywall", "upsell", "limitedlikes", "goldupsell", "blueprintupgrade",
+    0
+};
+
+/* ---- tiny string helpers (no libc deps beyond the compiler's inlining) - */
+
+static int ci_equal(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a, y = *b;
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
+        a++; b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+static int ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    const char *h = hay;
+    for (; *h; h++) {
+        const char *x = h, *y = needle;
+        while (*x && *y) {
+            char c = *x, d = *y;
+            if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            if (d >= 'A' && d <= 'Z') d = (char)(d + 32);
+            if (c != d) break;
+            x++; y++;
+        }
+        if (!*y) return 1;
+    }
+    return 0;
+}
+
+static int matches_any(const char *s, const char **needles) {
+    for (int i = 0; needles[i]; i++) {
+        if (ci_contains(s, needles[i])) return 1;
+    }
+    return 0;
+}
+
+static int starts_with(const char *s, const char *prefix) {
+    while (*prefix) {
+        if (*s != *prefix) return 0;
+        s++; prefix++;
+    }
+    return 1;
+}
+
+/* ---- forced IMPs ------------------------------------------------------- */
+
+static long imp_big(id self, SEL _cmd) { (void)self; (void)_cmd; return BIG_BALANCE; }
+static int  imp_yes(id self, SEL _cmd) { (void)self; (void)_cmd; return 1; }
+static int  imp_no(id self, SEL _cmd)  { (void)self; (void)_cmd; return 0; }
+
+/* ---- sweep ------------------------------------------------------------- */
+
+static int g_swept = 0;
+static int g_hooked = 0;
+
+static int is_integer_return(char c) {
+    return c == 'q' || c == 'Q' || c == 'i' || c == 'I'
+        || c == 'l' || c == 'L' || c == 's' || c == 'S';
+}
+
+static int is_bool_return(char c) {
+    return c == 'B' || c == 'c';
+}
+
+static void sweep_class(Class cls) {
+    const char *cname = class_getName(cls);
+    if (!cname) return;
+    if (starts_with(cname, "NSKVONotifying_")) return;
+    if (starts_with(cname, "__NSCF")) return;
+
+    unsigned int n = 0;
+    Method *methods = class_copyMethodList(cls, &n);
+    if (!methods) return;
+
+    for (unsigned int i = 0; i < n; i++) {
+        Method m = methods[i];
+        const char *sname = sel_getName(method_getName(m));
+        if (!sname) continue;
+
+        const char *enc = method_getTypeEncoding(m);
+        char rt = enc ? enc[0] : '?';
+
+        if (is_integer_return(rt) && matches_any(sname, kBalanceNeedles)) {
+            method_setImplementation(m, (IMP)imp_big);
+            g_hooked++;
+            printf("[MuzzUnlock] int  -[%s %s]\n", cname, sname);
+        } else if (is_bool_return(rt) && matches_any(sname, kGateNeedles)) {
+            method_setImplementation(m, (IMP)imp_yes);
+            g_hooked++;
+            printf("[MuzzUnlock] YES  -[%s %s]\n", cname, sname);
+        } else if (is_bool_return(rt) && matches_any(sname, kAtLimitNeedles)) {
+            method_setImplementation(m, (IMP)imp_no);
+            g_hooked++;
+            printf("[MuzzUnlock] NO   -[%s %s]\n", cname, sname);
+        }
+    }
+    free(methods);
+}
+
+static void run_sweep(void) {
+    if (g_swept) return;
+    g_swept = 1;
+
+    int total = objc_getClassList(0, 0);
+    if (total <= 0) return;
+    if (total > 65536) total = 65536;
+
+    static Class classes[65536];
+    total = objc_getClassList(classes, total);
+
+    for (int i = 0; i < total; i++) sweep_class(classes[i]);
+    printf("[MuzzUnlock] swept %d classes, %d hooks\n", total, g_hooked);
+}
+
+/* ---- NSUserDefaults counters ------------------------------------------- */
+
+static int key_targeted(const char *key) {
+    return key && matches_any(key, kDefaultsNeedles);
+}
+
+static long (*orig_integerForKey)(id, SEL, id);
+static int  (*orig_boolForKey)(id, SEL, id);
+static double (*orig_doubleForKey)(id, SEL, id);
+
+/* NSString's UTF8String has a stable ABI; that's how we read the key name
+   without linking Foundation. */
+typedef const char *(*utf8_fn)(id, SEL);
+
+static const char *nsstring_utf8(id s) {
+    if (!s) return 0;
+    SEL sel = sel_registerName("UTF8String");
+    Class c = object_getClass(s);
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return 0;
+    utf8_fn f = (utf8_fn)method_getImplementation(m);
+    return f(s, sel);
+}
+
+static long hook_integerForKey2(id self, SEL _cmd, id key) {
+    const char *k = nsstring_utf8(key);
+    if (key_targeted(k)) return BIG_BALANCE;
+    return orig_integerForKey ? orig_integerForKey(self, _cmd, key) : 0;
+}
+
+static int hook_boolForKey2(id self, SEL _cmd, id key) {
+    const char *k = nsstring_utf8(key);
+    if (key_targeted(k)) return 1;
+    return orig_boolForKey ? orig_boolForKey(self, _cmd, key) : 0;
+}
+
+static double hook_doubleForKey2(id self, SEL _cmd, id key) {
+    const char *k = nsstring_utf8(key);
+    if (key_targeted(k)) return (double)BIG_BALANCE;
+    return orig_doubleForKey ? orig_doubleForKey(self, _cmd, key) : 0.0;
+}
+
+static void install_defaults_hooks(void) {
+    Class ud = objc_getClass("NSUserDefaults");
+    if (!ud) return;
+
+    SEL s1 = sel_registerName("integerForKey:");
+    Method m1 = class_getInstanceMethod(ud, s1);
+    if (m1) {
+        orig_integerForKey = (long (*)(id, SEL, id))method_getImplementation(m1);
+        method_setImplementation(m1, (IMP)hook_integerForKey2);
+    }
+
+    SEL s2 = sel_registerName("boolForKey:");
+    Method m2 = class_getInstanceMethod(ud, s2);
+    if (m2) {
+        orig_boolForKey = (int (*)(id, SEL, id))method_getImplementation(m2);
+        method_setImplementation(m2, (IMP)hook_boolForKey2);
+    }
+
+    SEL s3 = sel_registerName("doubleForKey:");
+    Method m3 = class_getInstanceMethod(ud, s3);
+    if (m3) {
+        orig_doubleForKey = (double (*)(id, SEL, id))method_getImplementation(m3);
+        method_setImplementation(m3, (IMP)hook_doubleForKey2);
+    }
+
+    printf("[MuzzUnlock] defaults hooks installed\n");
+}
+
+/* ---- paywall presentation gate ---------------------------------------- */
+
+static int class_is_paywall(Class cls) {
+    const char *n = cls ? class_getName(cls) : 0;
+    return n && matches_any(n, kPaywallNeedles);
+}
+
+static void (*orig_present)(id, SEL, id, int, id);
+
+static void hook_presentViewController(id self, SEL _cmd, id target, int animated, id completion) {
+    run_sweep(); /* lazy second chance, first presentation is well after launch */
+    if (target && class_is_paywall(object_getClass(target))) {
+        printf("[MuzzUnlock] suppressed %s\n", class_getName(object_getClass(target)));
+        return;
+    }
+    if (orig_present) orig_present(self, _cmd, target, animated, completion);
+}
+
+static void install_presentation_gate(void) {
+    Class vc = objc_getClass("UIViewController");
+    if (!vc) return;
+    SEL sel = sel_registerName("presentViewController:animated:completion:");
+    Method m = class_getInstanceMethod(vc, sel);
+    if (!m) return;
+    orig_present = (void (*)(id, SEL, id, int, id))method_getImplementation(m);
+    method_setImplementation(m, (IMP)hook_presentViewController);
+    printf("[MuzzUnlock] presentation gate installed\n");
+}
+
+/* ---- entry ------------------------------------------------------------- */
+
+__attribute__((constructor))
+static void muzzunlock_init(void) {
+    printf("[MuzzUnlock] loaded\n");
+    install_defaults_hooks();
+    install_presentation_gate();
+    run_sweep();
+}

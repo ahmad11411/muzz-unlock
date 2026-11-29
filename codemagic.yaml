@@ -1,0 +1,29 @@
+workflows:
+  muzz-dylib:
+    name: Muzz dylib
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+      vars:
+        TARGET_TRIPLE: arm64-apple-ios15.0
+    scripts:
+      - name: Show toolchain
+        script: |
+          set -e
+          xcrun --version
+          xcrun --sdk iphoneos --show-sdk-path
+      - name: Build dylib
+        script: |
+          set -e
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun clang -target $TARGET_TRIPLE -O2 -c tweak/MuzzUnlock.c -o MuzzUnlock.o
+          xcrun clang -dynamiclib -target $TARGET_TRIPLE \
+            -isysroot "$SDK" \
+            -undefined dynamic_lookup \
+            -install_name @rpath/MuzzUnlock.dylib \
+            -o MuzzUnlock.dylib MuzzUnlock.o
+          ls -lh MuzzUnlock.dylib
+          file MuzzUnlock.dylib
+    artifacts:
+      - MuzzUnlock.dylib

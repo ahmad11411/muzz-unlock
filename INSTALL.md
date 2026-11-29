@@ -1,72 +1,96 @@
-# INSTALL — build on Windows, install into LiveContainer
+# INSTALL
 
-No Mac. No WSL. No Xcode. No Theos. The tweak is headerless pure C, so a
-portable LLVM bundle is all it needs.
+`MuzzUnlock.dylib` is built and sitting in the project root.
 
-## 1. Build
+```
+Muzz/MuzzUnlock.dylib        51 KB, arm64, iOS 15.0+, no linked libraries
+Muzz/out/MuzzUnlock.dylib    same file
+```
 
-The LLVM bundle is already downloading to `toolchain/llvm.tar.xz`. Extract it
-once:
+## Verified
+
+```
+ok   mach-o 64-bit, arm64
+ok   filetype = MH_DYLIB
+ok   LC_BUILD_VERSION platform=iOS minos=15.0
+ok   no linked libraries (pure dynamic_lookup)
+PASS
+```
+
+Built locally with clang 23.1.6 (portable LLVM, `-target arm64-apple-ios15.0`)
+and linked with `ld64.lld -undefined dynamic_lookup`, so it needs nothing from
+Apple's SDK. Rebuild any time: `bash scripts/build-windows.sh`.
+
+## Get it on the phone
+
+Fastest: serve it and open in Safari.
 
 ```bash
 cd C:/Users/Ahmad/Desktop/claude/Muzz
-python - <<'PY'
-import tarfile, os
-os.makedirs("toolchain/llvm", exist_ok=True)
-with tarfile.open("toolchain/llvm.tar.xz") as t:
-    t.extractall("toolchain")
-print(os.listdir("toolchain"))
-PY
-# rename the extracted top dir to toolchain/llvm
-mv toolchain/clang+llvm-* toolchain/llvm
+python -m http.server 8080 --bind 0.0.0.0
+# find your LAN IP
+ipconfig | grep -A4 "Wireless LAN" | grep IPv4
+# on the iPhone: http://<that-ip>:8080/MuzzUnlock.dylib
 ```
 
-Then:
+Or AirDrop / iCloud Drive / Files over USB.
 
-```bash
-bash scripts/build-windows.sh
-ls -lh out/MuzzUnlock.dylib
+## Put it in LiveContainer
+
+1. Open **LiveContainer**.
+2. Long-press **Muzz** → **Tweaks** (older builds: Settings → app → Tweak folder).
+3. Copy `MuzzUnlock.dylib` in.
+4. If LiveContainer offers to **re-sign / reinstall** the app after adding a
+   tweak, do it — the injected library has to be signed with your profile.
+5. **Full kill** LiveContainer (swipe it out of the app switcher).
+6. Launch Muzz.
+
+## Read the log — this is the important part
+
+The tweak writes to the guest app's Documents:
+
+```
+<LiveContainer app data>/Documents/muzzunlock.log
 ```
 
-That's it — `clang -target arm64-apple-ios15.0` for the object, `ld64.lld
--dylib -undefined dynamic_lookup` for the link. Nothing to link against, every
-ObjC symbol resolves at runtime.
+Open it from LiveContainer's file browser (app → data folder), or pull it off
+the device.
 
-## 2. Get it onto the phone
+What you're hoping to see:
 
-AirDrop, iCloud Drive, Files app over USB, or serve it and open in Safari:
-
-```bash
-cd out && python -m http.server 8080
-# on the iPhone: http://<pc-lan-ip>:8080/MuzzUnlock.dylib
+```
+[MuzzUnlock] loaded
+[MuzzUnlock] defaults hooks installed
+[MuzzUnlock] presentation gate installed
+[MuzzUnlock] int  -[SomeClass remainingLikesCount]
+[MuzzUnlock] int  -[SomeClass likesRemaining]
+[MuzzUnlock] swept 6132 classes, 4 hooks
+[MuzzUnlock] diag done: 7 candidates
 ```
 
-## 3. Load it in LiveContainer
+- **`hooks > 0`** → it's live. The client no longer blocks you on a stale
+  counter, and paywalls stop appearing.
+- **`hooks = 0` but `diag` lines** → the counter is Swift-only. Send me the
+  `DIAG` lines and I'll target the exact class in the next build.
+- **`diag done: 0 candidates`** → the counter lives in Realm/UserDefaults
+  only; the defaults hooks still work, and I'd go after the network response
+  instead.
 
-1. Long-press **Muzz** in LiveContainer → **Tweaks** (or Settings → the app →
-   Tweak folder).
-2. Copy `MuzzUnlock.dylib` in.
-3. **Reinstall / re-sign the app** if LiveContainer offers it — LiveContainer
-   has to sign the injected library with your profile, and adding a file to an
-   already-signed container can make the load fail.
-4. Force-quit LiveContainer completely (app switcher swipe-up).
-5. Launch Muzz.
+## What it does and doesn't do
 
-You should see `[MuzzUnlock] loaded` and `swept N classes, M hooks` in the
-device console (LiveContainer → Settings → Logs, or `idevicesyslog` if you
-have it). If M is 0, the app's counters are pure Swift and out of reach — say
-so and I'll go the response-rewriting route instead.
+Does: removes the client's own refusal to send a like, pins the cached
+counters, suppresses every upsell/paywall screen.
 
-## 4. What you'll notice
+Doesn't: create likes on Muzz's server. When your 12-hour window is genuinely
+spent, the swipe returns `NO_MORE_LIKES` and silently reverts instead of
+popping a paywall. That's their database.
 
-- No limited-likes modal, no paywall screens.
-- The app stops refusing to send a like based on its cached counter.
-- After a 12-hour window resets, you get every like the server actually grants,
-  instead of the client eating some of them.
+## Undo
 
-When the server truly says stop, the like silently reverts instead of popping
-the upsell. That's their database, not the patch.
+Delete the dylib from the tweak folder, relaunch.
 
-## 5. Undo
+## CI fallback
 
-Delete the dylib from the tweak folder and relaunch.
+`codemagic.yaml` builds the same dylib on a Mac mini M2 — already wired to
+`github.com/ahmad11411/muzz-unlock` and proven working (30 s build). Use it if
+you ever rebuild from a machine without the local LLVM bundle.
